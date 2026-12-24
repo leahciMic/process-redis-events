@@ -1,6 +1,6 @@
 # Changelog (TypeScript)
 
-## Unreleased
+## 5.3.0
 
 - New: `BatchConsumer`, the counterpart of the Python library's: batches with a result per message, a failed batch
   retried one message at a time, transient failures retried in place (no delivery used up, 15 min window) and outages
