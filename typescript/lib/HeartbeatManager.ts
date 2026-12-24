@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis'
+import type { Logger } from './Logger.js'
 
 /**
  * Resets the idle time of the ids still owned by this consumer and returns
@@ -30,7 +31,8 @@ export class HeartbeatManager {
     private readonly stream: string,
     private readonly consumerGroup: string,
     private readonly consumerId: string,
-    heartbeatIntervalMs = 15_000
+    heartbeatIntervalMs = 15_000,
+    private readonly logger: Pick<Logger, 'error'> = console
   ) {
     this.intervalId = setInterval(() => {
       void this.sendHeartbeats()
@@ -61,11 +63,11 @@ export class HeartbeatManager {
         )) as string[] | null
         lost.push(...(reply ?? []))
       } catch (err) {
-        console.error('Error sending heartbeats:', err)
+        this.logger.error('Error sending heartbeats:', err)
       }
     }
     if (lost.length > 0) {
-      console.error(
+      this.logger.error(
         `${lost.length} message(s) in progress on ${this.stream} were acknowledged or reclaimed by another consumer: ${lost.slice(0, 5).join(', ')}`
       )
     }
