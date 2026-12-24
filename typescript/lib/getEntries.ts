@@ -48,6 +48,86 @@ export function parseEntry(
   }
 }
 
+/** Where a consumer reads from, and how much at a time. */
+type EntrySource = {
+  redis: Redis
+  stream: string
+  consumerGroup: string
+  consumerId: string
+  batchSize: number
+}
+
+/**
+ * Turns entries just redelivered to a consumer into raw entries, with their
+ * `attempts` read from Redis. Entries acked or claimed by another consumer in
+ * the meantime are left out.
+ */
+async function withAttempts(
+  { redis, stream, consumerGroup, consumerId }: EntrySource,
+  redelivered: [string, string[]][]
+): Promise<RawEntry[]> {
+  // One round trip for every id's delivery count.
+  const pipeline = redis.pipeline()
+  for (const [id] of redelivered) {
+    pipeline.xpending(stream, consumerGroup, id, id, 1)
+  }
+  const results = (await pipeline.exec()) ?? []
+
+  const entries: RawEntry[] = []
+  redelivered.forEach(([id, values], index) => {
+    const [error, reply] = results[index] ?? [null, null]
+    if (error) throw error
+    const pending = (reply as [string, string, number, number][])[0]
+    if (!pending || pending[1] !== consumerId) return
+    // XREADGROUP set the count to 1 and every redelivery adds 1.
+    entries.push(parseEntry(id, values, Math.max(Number(pending[3]) - 1, 0)))
+  })
+  return entries
+}
+
+/**
+ * Reads the next batch of the entries already pending for this consumer's name,
+ * left by an earlier process, each a redelivery. Empty once `cursor` is null,
+ * i.e. when all of them were read.
+ */
+export async function getOwnEntries(
+  source: EntrySource & {
+    /** Id of the last entry read, null once there are none left */
+    cursor: { value: string | null }
+  }
+): Promise<RawEntry[]> {
+  const { redis, stream, consumerGroup, consumerId, batchSize, cursor } = source
+  while (cursor.value !== null) {
+    // An id instead of `>` reads the consumer's own pending entries after it
+    // (and increments their delivery count).
+    const reply = (await redis.xreadgroup(
+      'GROUP',
+      consumerGroup,
+      consumerId,
+      'COUNT',
+      batchSize,
+      'STREAMS',
+      stream,
+      cursor.value
+    )) as null | [[string, [string, string[] | null][]]]
+    const pending = reply?.[0][1] ?? []
+    cursor.value = pending.at(-1)?.[0] ?? null
+
+    const live: [string, string[]][] = []
+    const deletedIds: string[] = []
+    for (const [id, values] of pending) {
+      if (values?.length) live.push([id, values])
+      else deletedIds.push(id)
+    }
+    if (deletedIds.length > 0) {
+      await redis.xack(stream, consumerGroup, ...deletedIds)
+    }
+    const entries = live.length > 0 ? await withAttempts(source, live) : []
+    if (entries.length > 0) return entries
+  }
+  return []
+}
+
 /**
  * Reads the next batch for a consumer: entries idle for longer than
  * `reclaimAfter` (from any consumer of the group) are claimed first; if there
@@ -66,14 +146,9 @@ export async function getEntries({
   reclaimAfter,
   signal,
   cursor = { value: RedisStreamCursors.Oldest as string }
-}: {
-  redis: Redis
-  consumerId: string
+}: EntrySource & {
   reclaimAfter: number
-  batchSize: number
   blockFor: number
-  stream: string
-  consumerGroup: string
   signal: AbortSignal
   /** XAUTOCLAIM scan position, kept between calls */
   cursor?: { value: string }
@@ -114,24 +189,10 @@ export async function getEntries({
   }
 
   if (claimedEntries.length > 0) {
-    // One round trip for every claimed id's delivery count.
-    const pipeline = redis.pipeline()
-    for (const [id] of claimedEntries) {
-      pipeline.xpending(stream, consumerGroup, id, id, 1)
-    }
-    const results = (await pipeline.exec()) ?? []
-
-    const entries: RawEntry[] = []
-    claimedEntries.forEach(([id, values], index) => {
-      const [error, reply] = results[index] ?? [null, null]
-      if (error) throw error
-      const pending = (reply as [string, string, number, number][])[0]
-      // Acked or claimed by another consumer in the meantime.
-      if (!pending || pending[1] !== consumerId) return
-      // XREADGROUP set the count to 1 and every claim adds 1.
-      entries.push(parseEntry(id, values, Math.max(Number(pending[3]) - 1, 0)))
-    })
-    return entries
+    return withAttempts(
+      { redis, stream, consumerGroup, consumerId, batchSize },
+      claimedEntries
+    )
   }
 
   if (signal.aborted) {

@@ -8,7 +8,8 @@ import type { StreamEvent } from './lib/StreamEvent.js'
 import { HeartbeatManager } from './lib/HeartbeatManager.js'
 import { nanoid } from 'nanoid'
 import { createGroup } from './lib/createGroup.js'
-import { getEntries, type RawEntry } from './lib/getEntries.js'
+import { getEntries, getOwnEntries, type RawEntry } from './lib/getEntries.js'
+import type { Logger } from './lib/Logger.js'
 import pQueue from 'p-queue'
 import z from 'zod'
 import { chunk } from './lib/chunk.js'
@@ -37,6 +38,7 @@ export class Stream<T extends Record<string, unknown>> {
   private readonly produceEvents: boolean = false
   /** Whether to use dead letter queue */
   private readonly useDLQ: boolean = true
+  private readonly logger: Pick<Logger, 'error'>
 
   private readonly streamKey: string
   private readonly dlqStreamKey: string
@@ -48,11 +50,14 @@ export class Stream<T extends Record<string, unknown>> {
     produceEvents?: boolean
     useDLQ?: boolean
     telemetryConfig?: TelemetryConfig
+    /** Where errors are logged. Default: `console`. */
+    logger?: Pick<Logger, 'error'>
   }) {
     this.name = options.name
     this.createRedis = options.createRedis
     this.produceEvents = options.produceEvents ?? false
     this.useDLQ = options.useDLQ ?? true
+    this.logger = options.logger ?? console
     this.redis = this.createRedis()
     this.telemetry = new RedisStreamTelemetry({
       streamName: this.name,
@@ -180,7 +185,8 @@ export class Stream<T extends Record<string, unknown>> {
       name: this.eventsStreamKey,
       createRedis: this.createRedis,
       produceEvents: false,
-      useDLQ: false
+      useDLQ: false,
+      logger: this.logger
     })
   }
 
@@ -193,7 +199,8 @@ export class Stream<T extends Record<string, unknown>> {
       name: this.dlqStreamKey,
       createRedis: this.createRedis,
       useDLQ: false,
-      produceEvents: false
+      produceEvents: false,
+      logger: this.logger
     })
   }
 
@@ -235,7 +242,7 @@ export class Stream<T extends Record<string, unknown>> {
         try {
           retry = item.attempts === 0 || shouldRetry(item.attempts, item.data)
         } catch (error) {
-          console.error(
+          this.logger.error(
             `shouldRetry threw for message ${item.id} in ${this.streamKey}; retrying it:`,
             error
           )
@@ -265,7 +272,7 @@ export class Stream<T extends Record<string, unknown>> {
           })
         } catch (error) {
           // Leave it pending: it's reclaimed and checked again after the lease.
-          console.error(
+          this.logger.error(
             `Failed to move message ${item.id} to dead letter queue ${this.dlqStreamKey}; it stays pending and will be retried:`,
             error
           )
@@ -294,7 +301,10 @@ export class Stream<T extends Record<string, unknown>> {
     try {
       await this.createEventStream().add(event)
     } catch (error) {
-      console.error(`Failed to add event to ${this.eventsStreamKey}:`, error)
+      this.logger.error(
+        `Failed to add event to ${this.eventsStreamKey}:`,
+        error
+      )
     }
   }
 
@@ -309,6 +319,8 @@ export class Stream<T extends Record<string, unknown>> {
       shouldRetry?: (attempt: number, entry: T) => boolean
       concurrency?: number
       leaseMs?: number
+      blockMs?: number
+      reclaimOwn?: boolean
       onError?: (error: unknown, queueItem: QueueItem<T>) => void
     },
     callback: (queueItem: QueueItem<T>) => Promise<void>
@@ -325,6 +337,8 @@ export class Stream<T extends Record<string, unknown>> {
       shouldRetry?: (attempt: number, entry: T) => boolean
       concurrency?: number
       leaseMs?: number
+      blockMs?: number
+      reclaimOwn?: boolean
       onError?: (error: unknown, queueItem: QueueItem<R>) => void
     },
     callback: (queueItem: QueueItem<R>) => Promise<void>
@@ -341,6 +355,11 @@ export class Stream<T extends Record<string, unknown>> {
    *
    * A callback that throws is reported to `onError` (default: console.error)
    * and the message is retried after `leaseMs`.
+   *
+   * `reclaimOwn` (default false) starts with the messages that are already
+   * pending for `consumerId`, left by an earlier process with that name, each a
+   * redelivery, instead of waiting for their lease. Only for a name that no
+   * other live process uses.
    */
   async process<R>(
     {
@@ -354,8 +373,12 @@ export class Stream<T extends Record<string, unknown>> {
       map,
       /** Lease duration for processing messages, leases are auto-extended */
       leaseMs = 30_000,
+      /** Longest blocking read; by default (and at most) a second less than the lease */
+      blockMs = Infinity,
+      /** First take over the messages already pending for `consumerId` */
+      reclaimOwn = false,
       onError = (error, queueItem) => {
-        console.error(
+        this.logger.error(
           `Error processing message ${queueItem.id} from ${this.streamKey}:`,
           error
         )
@@ -370,6 +393,8 @@ export class Stream<T extends Record<string, unknown>> {
       shouldRetry?: (attempt: number, entry: T) => boolean
       concurrency?: number
       leaseMs?: number
+      blockMs?: number
+      reclaimOwn?: boolean
       onError?: (error: unknown, queueItem: QueueItem<any>) => void
     },
     callback: (queueItem: QueueItem<R>) => Promise<void>
@@ -384,12 +409,14 @@ export class Stream<T extends Record<string, unknown>> {
     const xclaimBlockTimeout = Math.max(
       Math.min(
         leaseMs - 1_000,
+        blockMs,
         commandTimeout ? commandTimeout - 1_000 : Infinity
       ),
       commandTimeout ? Math.min(100, commandTimeout / 2) : 100
     )
     const reclaimAfter = leaseMs + 100
     const cursor = { value: '0-0' }
+    const ownCursor = { value: reclaimOwn ? '0-0' : null }
 
     const telemetry = this.telemetry.child({
       consumerGroup,
@@ -401,7 +428,8 @@ export class Stream<T extends Record<string, unknown>> {
       this.streamKey,
       consumerGroup,
       consumerId,
-      heartbeat
+      heartbeat,
+      this.logger
     )
     const release = (id: string) => heartbeatManager.remove(id)
 
@@ -445,7 +473,7 @@ export class Stream<T extends Record<string, unknown>> {
       try {
         onError(error, item)
       } catch (onErrorError) {
-        console.error('onError threw:', onErrorError)
+        this.logger.error('onError threw:', onErrorError)
       }
     }
 
@@ -472,7 +500,7 @@ export class Stream<T extends Record<string, unknown>> {
         await redis.xack(this.streamKey, consumerGroup, item.id)
       } catch (e) {
         // The message is processed again after the lease.
-        console.error(
+        this.logger.error(
           `Failed to ack message ${item.id} in ${this.streamKey}:`,
           e
         )
@@ -489,13 +517,13 @@ export class Stream<T extends Record<string, unknown>> {
       try {
         await this.moveToDeadLetterQueue(entry.id, consumerGroup, () => {
           if (!this.useDLQ) {
-            console.error(
+            this.logger.error(
               `Dropping message ${entry.id} from ${this.streamKey}: it can't be parsed:`,
               entry.parseError
             )
             return undefined
           }
-          console.error(
+          this.logger.error(
             `Moving message ${entry.id} from ${this.streamKey} to ${this.dlqStreamKey}: it can't be parsed:`,
             entry.parseError
           )
@@ -512,7 +540,7 @@ export class Stream<T extends Record<string, unknown>> {
           } as unknown as T)
         })
       } catch (error) {
-        console.error(
+        this.logger.error(
           `Failed to move unparseable message ${entry.id} to ${this.dlqStreamKey}; it stays pending and will be retried:`,
           error
         )
@@ -544,7 +572,7 @@ export class Stream<T extends Record<string, unknown>> {
         } catch (error) {
           if (signal.aborted) break
           backoffMs = Math.min(Math.max(backoffMs * 2, 100), 5_000)
-          console.error(
+          this.logger.error(
             `Error creating consumer group ${consumerGroup} on ${this.streamKey}, retrying in ${backoffMs}ms:`,
             error
           )
@@ -559,17 +587,24 @@ export class Stream<T extends Record<string, unknown>> {
           await queue.onSizeLessThan(concurrency)
           if (signal.aborted) break
 
-          const entries = await getEntries({
+          const source = {
             redis: streamRedis,
             stream: this.streamKey,
             consumerGroup,
             consumerId,
-            blockFor: xclaimBlockTimeout,
-            batchSize,
-            reclaimAfter,
-            signal,
-            cursor
-          })
+            batchSize
+          }
+          const own = await getOwnEntries({ ...source, cursor: ownCursor })
+          const entries =
+            own.length > 0
+              ? own
+              : await getEntries({
+                  ...source,
+                  blockFor: xclaimBlockTimeout,
+                  reclaimAfter,
+                  signal,
+                  cursor
+                })
           backoffMs = 0
 
           if (signal.aborted) {
@@ -644,7 +679,7 @@ export class Stream<T extends Record<string, unknown>> {
             ).catch(() => {})
           }
           backoffMs = Math.min(Math.max(backoffMs * 2, 100), 5_000)
-          console.error(
+          this.logger.error(
             `Error processing entries from ${this.streamKey}, retrying in ${backoffMs}ms:`,
             error
           )
